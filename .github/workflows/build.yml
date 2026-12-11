@@ -20,56 +20,50 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     steps:
-      - name: Restore wheel cache
-        uses: actions/cache@v4
-        with:
-          path: cache
-          key: wheels-${{ github.run_id }}
-          restore-keys: wheels-
-
       - name: Start container
         run: |
-          mkdir -p cache
-          chmod -R 777 cache
-          docker run -d --name tb -v $PWD/cache:/cache termux/termux-docker:aarch64 sleep infinity
+          docker run -d --name tb termux/termux-docker:aarch64 sleep infinity
 
-      - name: Install packages
+      - name: Write build script
         run: |
-          docker exec -u system $TERMUX_ENV tb sh -c '
-            set -ex
-            pkg update -y
-            pkg upgrade -y
-            pkg install -y python python-pip clang make cmake ninja rust binutils libffi openssl git patchelf pkg-config libxml2 libxslt zlib
-            python --version
-            pip install -U pip wheel setuptools --break-system-packages
-          '
+          cat > build.sh << 'EOF'
+          set -ex
+          pkg update -y
+          pkg upgrade -y
+          pkg install -y python python-pip clang make cmake ninja rust binutils \
+            libffi openssl git patchelf pkg-config libxml2 libxslt zlib z3
+          python --version
+          pip install -U pip wheel setuptools --break-system-packages
 
-      - name: Build z3-solver
-        run: |
-          docker exec -u system $TERMUX_ENV tb sh -c '
-            set -ex
-            mkdir -p $HOME/out
-            cp -n /cache/*.whl $HOME/out/ 2>/dev/null || true
-            export _PYTHON_HOST_PLATFORM=linux-aarch64
-            export MAKEFLAGS="-j$(nproc)"
-            if ! ls $HOME/out/z3_solver*.whl >/dev/null 2>&1; then
-              pip wheel z3-solver -w $HOME/out --no-deps --no-build-isolation \
-                || pip wheel z3-solver -w $HOME/out --no-deps
-            fi
-            ls -la $HOME/out
-          '
+          # z3 python bindings from Termux
+          python -c "import z3; print('z3 version:', z3.get_version_string())"
+          Z3VER=$(python -c "import z3; v=z3.get_version_string().split('.'); v=(v+['0']*4)[:4]; print('.'.join(v))")
+          echo "stub version: $Z3VER"
 
-      - name: Build requested package and dependencies
+          mkdir -p $HOME/out $HOME/stub
+          cd $HOME/stub
+          printf '%s\n' \
+            '[build-system]' \
+            'requires = ["setuptools"]' \
+            'build-backend = "setuptools.build_meta"' \
+            '[project]' \
+            'name = "z3-solver"' \
+            "version = \"$Z3VER\"" \
+            > pyproject.toml
+          pip wheel . -w $HOME/out --no-deps
+          echo "z3-solver==$Z3VER" > $HOME/constraints.txt
+
+          export MAKEFLAGS="-j$(nproc)"
+          export CARGO_BUILD_JOBS=$(nproc)
+          cd $HOME
+          pip wheel ${{ inputs.package }} -w $HOME/out -c $HOME/constraints.txt --find-links $HOME/out
+          ls -la $HOME/out
+          EOF
+
+      - name: Build
         run: |
-          docker exec -u system $TERMUX_ENV tb sh -c '
-            set -ex
-            export _PYTHON_HOST_PLATFORM=linux-aarch64
-            export MAKEFLAGS="-j$(nproc)"
-            export CARGO_BUILD_JOBS=$(nproc)
-            pip wheel ${{ inputs.package }} -w $HOME/out --find-links $HOME/out
-            cp -n $HOME/out/*.whl /cache/ || true
-            ls -la $HOME/out
-          '
+          docker cp build.sh tb:/data/data/com.termux/files/home/build.sh
+          docker exec -u system $TERMUX_ENV tb sh /data/data/com.termux/files/home/build.sh
 
       - name: Copy wheels out
         if: always()
