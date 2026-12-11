@@ -7,6 +7,14 @@ on:
         required: true
         default: "angr"
 
+env:
+  TERMUX_ENV: >-
+    -e HOME=/data/data/com.termux/files/home
+    -e PREFIX=/data/data/com.termux/files/usr
+    -e PATH=/data/data/com.termux/files/usr/bin
+    -e TMPDIR=/data/data/com.termux/files/usr/tmp
+    -e LANG=en_US.UTF-8
+
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
@@ -27,7 +35,7 @@ jobs:
 
       - name: Install packages
         run: |
-          docker exec tb sh -c '
+          docker exec -u system $TERMUX_ENV tb sh -c '
             set -ex
             pkg update -y
             pkg upgrade -y
@@ -38,7 +46,7 @@ jobs:
 
       - name: Build z3-solver
         run: |
-          docker exec tb sh -c '
+          docker exec -u system $TERMUX_ENV tb sh -c '
             set -ex
             mkdir -p $HOME/out
             cp -n /cache/*.whl $HOME/out/ 2>/dev/null || true
@@ -53,7 +61,7 @@ jobs:
 
       - name: Build requested package and dependencies
         run: |
-          docker exec tb sh -c '
+          docker exec -u system $TERMUX_ENV tb sh -c '
             set -ex
             export _PYTHON_HOST_PLATFORM=linux-aarch64
             export MAKEFLAGS="-j$(nproc)"
