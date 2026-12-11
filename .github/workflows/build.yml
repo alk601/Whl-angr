@@ -1,0 +1,77 @@
+name: build-termux-wheels
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "pip package to build"
+        required: true
+        default: "angr"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - name: Restore wheel cache
+        uses: actions/cache@v4
+        with:
+          path: cache
+          key: wheels-${{ github.run_id }}
+          restore-keys: wheels-
+
+      - name: Start container
+        run: |
+          mkdir -p cache
+          chmod -R 777 cache
+          docker run -d --name tb -v $PWD/cache:/cache termux/termux-docker:aarch64 sleep infinity
+
+      - name: Install packages
+        run: |
+          docker exec tb sh -c '
+            set -ex
+            pkg update -y
+            pkg upgrade -y
+            pkg install -y python python-pip clang make cmake ninja rust binutils libffi openssl git patchelf pkg-config libxml2 libxslt zlib
+            python --version
+            pip install -U pip wheel setuptools --break-system-packages
+          '
+
+      - name: Build z3-solver
+        run: |
+          docker exec tb sh -c '
+            set -ex
+            mkdir -p $HOME/out
+            cp -n /cache/*.whl $HOME/out/ 2>/dev/null || true
+            export _PYTHON_HOST_PLATFORM=linux-aarch64
+            export MAKEFLAGS="-j$(nproc)"
+            if ! ls $HOME/out/z3_solver*.whl >/dev/null 2>&1; then
+              pip wheel z3-solver -w $HOME/out --no-deps --no-build-isolation \
+                || pip wheel z3-solver -w $HOME/out --no-deps
+            fi
+            ls -la $HOME/out
+          '
+
+      - name: Build requested package and dependencies
+        run: |
+          docker exec tb sh -c '
+            set -ex
+            export _PYTHON_HOST_PLATFORM=linux-aarch64
+            export MAKEFLAGS="-j$(nproc)"
+            export CARGO_BUILD_JOBS=$(nproc)
+            pip wheel ${{ inputs.package }} -w $HOME/out --find-links $HOME/out
+            cp -n $HOME/out/*.whl /cache/ || true
+            ls -la $HOME/out
+          '
+
+      - name: Copy wheels out
+        if: always()
+        run: |
+          mkdir -p out
+          docker cp tb:/data/data/com.termux/files/home/out/. out/ || true
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wheels
+          path: out/
