@@ -6,6 +6,14 @@ on:
         description: "pip package to build"
         required: true
         default: "angr"
+      native_deps:
+        description: "native deps to pre-build one by one (space separated, can be empty)"
+        required: false
+        default: "cffi capstone==5.0.9 lmdb==3.0.0 msgspec psutil pydemumble pypcode==4.1.0 pyvex==10.0.8"
+      z3_stub_version:
+        description: "version the fake z3-solver wheel reports (angr pins 5.4.1.0)"
+        required: true
+        default: "5.4.1.0"
 
 env:
   TERMUX_ENV: >-
@@ -21,55 +29,163 @@ jobs:
     timeout-minutes: 360
     steps:
       - name: Start container
-        run: |
-          docker run -d --name tb termux/termux-docker:aarch64 sleep infinity
+        run: docker run -d --name tb termux/termux-docker:aarch64 sleep infinity
 
-      - name: Write build script
+      - name: Write scripts
         run: |
-          cat > build.sh << 'EOF'
-          set -ex
+          cat > stub.sh << 'EOF_STUB'
+          #!/bin/sh
+          # Builds a pure-python "z3-solver" wheel that uses Termux's own libz3.so.
+          # Usage: stub.sh <stub-version> <out-dir>
+          set -eu
+          STUB_VERSION="$1"
+          OUT="$2"
+          W="$HOME/z3work"
+          rm -rf "$W"; mkdir -p "$W" "$OUT"
+          cd "$W"
+
+          REALVER=$(z3 --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+          echo "Termux z3 version: $REALVER   stub wheel version: $STUB_VERSION"
+
+          cat > geturl.py << 'PYEOF'
+          import json, sys, urllib.request
+          want = sys.argv[1]
+          def get(u):
+              with urllib.request.urlopen(u) as r:
+                  return json.load(r)
+          try:
+              d = get("https://pypi.org/pypi/z3-solver/%s/json" % want)
+          except Exception:
+              d = get("https://pypi.org/pypi/z3-solver/json")
+          print([f["url"] for f in d["urls"] if f["packagetype"] == "sdist"][0])
+          PYEOF
+
+          URL=$(python geturl.py "$REALVER.0")
+          echo "sdist: $URL"
+          curl -sSLO "$URL"
+          tar xzf z3_solver-*.tar.gz
+          SRC=$(ls -d "$W"/z3_solver-*/ | head -n1)
+          echo "source dir: $SRC"
+
+          STUB="$W/stub"
+          mkdir -p "$STUB/z3/lib"
+          cp "$SRC"/z3/*.py "$STUB/z3/"
+
+          cd "$SRC/core"
+          HDRS=""
+          for f in z3_api.h z3_ast_containers.h z3_algebraic.h z3_polynomial.h z3_rcf.h z3_fixedpoint.h z3_optimization.h z3_fpa.h z3_spacer.h; do
+            HDRS="$HDRS src/api/$f"
+          done
+          python scripts/update_api.py $HDRS --z3py-output-dir "$STUB"
+          python scripts/mk_consts_files.py $HDRS --z3py-output-dir "$STUB"
+          ls -la "$STUB/z3"
+          test -f "$STUB/z3/z3core.py"
+          test -f "$STUB/z3/z3consts.py"
+
+          echo "libz3.so is provided by the Termux z3 package (PREFIX/lib)." > "$STUB/z3/lib/README.txt"
+          cat > "$STUB/pyproject.toml" << PYEOF
+          [build-system]
+          requires = ["setuptools>=64", "wheel"]
+          build-backend = "setuptools.build_meta"
+
+          [project]
+          name = "z3-solver"
+          version = "$STUB_VERSION"
+          description = "z3 python bindings that use the Termux libz3.so"
+          dependencies = []
+
+          [tool.setuptools]
+          packages = ["z3"]
+          include-package-data = true
+
+          [tool.setuptools.package-data]
+          z3 = ["lib/*"]
+          PYEOF
+
+          cd "$STUB"
+          pip wheel . -w "$OUT" --no-deps
+          ls -la "$OUT"
+          EOF_STUB
+          cat > build.sh << 'EOF_BUILD'
+          #!/bin/sh
+          # Runs inside the Termux container as user "system".
+          # Env: PKG_NAME, NATIVE_DEPS, Z3_STUB_VERSION
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          OUT="$HOME/out"
+          LOGS="$HOME/logs"
+          mkdir -p "$OUT" "$LOGS"
+
+          echo "##### install Termux packages"
           pkg update -y
           pkg upgrade -y
-          pkg install -y python python-pip clang make cmake ninja rust binutils \
-            libffi openssl git patchelf pkg-config libxml2 libxslt zlib z3
+          pkg install -y python python-pip clang make cmake ninja rust binutils libffi openssl \
+            git patchelf pkg-config libxml2 libxslt zlib z3 curl
           python --version
-          pip install -U pip wheel setuptools --break-system-packages
-
-          # z3 python bindings from Termux
-          python -c "import z3; print('z3 version:', z3.get_version_string())"
-          Z3VER=$(python -c "import z3; v=z3.get_version_string().split('.'); v=(v+['0']*4)[:4]; print('.'.join(v))")
-          echo "stub version: $Z3VER"
-
-          mkdir -p $HOME/out $HOME/stub
-          cd $HOME/stub
-          printf '%s\n' \
-            '[build-system]' \
-            'requires = ["setuptools"]' \
-            'build-backend = "setuptools.build_meta"' \
-            '[project]' \
-            'name = "z3-solver"' \
-            "version = \"$Z3VER\"" \
-            > pyproject.toml
-          pip wheel . -w $HOME/out --no-deps
-          echo "z3-solver==$Z3VER" > $HOME/constraints.txt
+          pip install -U wheel setuptools --break-system-packages
 
           export MAKEFLAGS="-j$(nproc)"
-          export CARGO_BUILD_JOBS=$(nproc)
-          cd $HOME
-          pip wheel ${{ inputs.package }} -w $HOME/out -c $HOME/constraints.txt --find-links $HOME/out
-          ls -la $HOME/out
-          EOF
+          export CARGO_BUILD_JOBS="$(nproc)"
+
+          echo "##### z3-solver stub (uses Termux libz3.so, nothing is compiled)"
+          sh "$HOME/stub.sh" "$Z3_STUB_VERSION" "$OUT"
+          pip install --no-deps --break-system-packages --force-reinstall "$OUT"/z3_solver-*.whl
+          python -c "
+          import z3
+          print('z3 module OK, version', z3.get_version_string())
+          x = z3.BitVec('x', 32)
+          s = z3.Solver()
+          s.add(x * 3 == 12, x > 0)
+          print(s.check(), s.model())
+          "
+
+          echo "##### native dependencies, one by one"
+          FAILED=""
+          for dep in $NATIVE_DEPS; do
+            name=$(echo "$dep" | tr -c 'A-Za-z0-9\n' '_')
+            echo "=== building $dep"
+            if pip wheel "$dep" -w "$OUT" --no-deps --find-links "$OUT" > "$LOGS/$name.log" 2>&1; then
+              echo "    OK"
+            else
+              echo "    FAILED: $dep  (last lines of log)"
+              tail -n 40 "$LOGS/$name.log"
+              FAILED="$FAILED $dep"
+            fi
+          done
+          echo "native deps failed:${FAILED:- none}"
+
+          echo "##### main package: $PKG_NAME"
+          pip wheel "$PKG_NAME" -w "$OUT" --find-links "$OUT" --only-binary z3-solver 2>&1 | tee "$LOGS/main.log" | tail -n 60
+          ls -la "$OUT"
+
+          echo "##### smoke test: install from the wheels only"
+          if pip install --no-index --find-links "$OUT" --break-system-packages "$PKG_NAME"; then
+            python -c "import $PKG_NAME; print('import OK', '$PKG_NAME')" || echo "SMOKE TEST: import failed"
+          else
+            echo "SMOKE TEST: install failed"
+          fi
+          echo "##### DONE"
+          EOF_BUILD
 
       - name: Build
+        env:
+          PKG_NAME: ${{ inputs.package }}
+          NATIVE_DEPS: ${{ inputs.native_deps }}
+          Z3_STUB_VERSION: ${{ inputs.z3_stub_version }}
         run: |
-          docker cp build.sh tb:/data/data/com.termux/files/home/build.sh
-          docker exec -u system $TERMUX_ENV tb sh /data/data/com.termux/files/home/build.sh
+          H=/data/data/com.termux/files/home
+          docker cp stub.sh tb:$H/stub.sh
+          docker cp build.sh tb:$H/build.sh
+          docker exec -u system $TERMUX_ENV \
+            -e PKG_NAME -e NATIVE_DEPS -e Z3_STUB_VERSION \
+            tb sh $H/build.sh
 
       - name: Copy wheels out
         if: always()
         run: |
           mkdir -p out
           docker cp tb:/data/data/com.termux/files/home/out/. out/ || true
+          docker cp tb:/data/data/com.termux/files/home/logs out/logs || true
           ls -la out
 
       - uses: actions/upload-artifact@v4
