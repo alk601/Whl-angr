@@ -1,4 +1,4 @@
-name: inspect-z3
+name: inspect-all
 on: workflow_dispatch
 
 env:
@@ -17,25 +17,114 @@ jobs:
       - name: Start container
         run: docker run -d --name tb termux/termux-docker:aarch64 sleep infinity
 
+      - name: Write scripts
+        run: |
+          cat > pypi.py << 'EOF'
+          import json, re, urllib.request
+
+          def get(name):
+              url = "https://pypi.org/pypi/%s/json" % name
+              with urllib.request.urlopen(url) as r:
+                  return json.load(r)
+
+          d = get("z3-solver")
+          print("z3-solver latest:", d["info"]["version"])
+          for f in d["urls"]:
+              print("  ", f["packagetype"], f["filename"])
+          print("z3-solver versions (last 12):", list(d["releases"].keys())[-12:])
+
+          a = get("angr")
+          print("angr latest:", a["info"]["version"])
+          print("angr requires_dist:")
+          deps = []
+          for r in a["info"].get("requires_dist") or []:
+              print("  ", r)
+              if "extra ==" not in r:
+                  deps.append(re.split(r"[ ;<>=!~\[(]", r, 1)[0])
+
+          print("--- dependency package types on PyPI ---")
+          for n in sorted(set(deps)):
+              try:
+                  x = get(n)
+                  files = x["urls"]
+                  has_sdist = any(f["packagetype"] == "sdist" for f in files)
+                  pure = any(f["filename"].endswith("none-any.whl") for f in files)
+                  native = [f["filename"] for f in files
+                            if f["packagetype"] == "bdist_wheel" and not f["filename"].endswith("none-any.whl")]
+                  print(n, x["info"]["version"],
+                        "sdist" if has_sdist else "NO-SDIST",
+                        "pure-wheel" if pure else "no-pure-wheel",
+                        "native-wheels:", len(native))
+              except Exception as e:
+                  print(n, "ERR", e)
+          EOF
+
+          cat > inspect.sh << 'EOF'
+          mkdir -p $HOME/art
+          pkg update -y
+          pkg install -y python python-pip curl z3
+          pip install setuptools wheel --break-system-packages
+
+          echo "##### 1. VERSIONS"
+          python --version
+          z3 --version
+          python -c "import sysconfig,platform;print(sysconfig.get_platform(), platform.system(), platform.machine())"
+
+          echo "##### 2. LIBZ3 AND PACKAGE FILES"
+          ls -la $PREFIX/lib | grep -i z3
+          dpkg -L z3 | head -60
+
+          echo "##### 3. PIP COMPATIBLE TAGS"
+          pip debug --verbose 2>&1 | sed -n '/Compatible tags/,$p' | head -15
+
+          echo "##### 4. TERMUX PACKAGES"
+          for p in unicorn capstone cffi numpy z3; do
+            echo "--- pkg search $p"
+            pkg search $p 2>/dev/null | head -8
+          done
+
+          echo "##### 5. PYPI INFO (angr deps)"
+          python $HOME/pypi.py
+
+          echo "##### 6. Z3-SOLVER SDIST"
+          mkdir -p $HOME/zt && cd $HOME/zt
+          URL=$(python -c "import json,urllib.request;d=json.load(urllib.request.urlopen('https://pypi.org/pypi/z3-solver/json'));print([f['url'] for f in d['urls'] if f['packagetype']=='sdist'][0])")
+          echo "sdist url: $URL"
+          curl -sLO "$URL"
+          ls -la
+          F=$(ls z3_solver-*.tar.gz | head -1)
+          echo "--- top of sdist"
+          tar tzf $F | head -60
+          echo "--- python files under z3/"
+          tar tzf $F | grep -E "/z3/.*\.py$" | head -30
+          tar xzf $F
+          cd $HOME/zt/z3_solver-*/
+          cp setup.py $HOME/art/setup.py.txt
+          wc -l setup.py
+          echo "--- platform related lines in setup.py"
+          grep -n -iE "aarch64|android|platform|libz3|manylinux|\.so" setup.py | head -80
+          echo "--- setup.py lines 340-420"
+          sed -n '340,420p' setup.py
+          echo "--- how python code loads libz3"
+          grep -rn -E "libz3|Z3_LIB|find_library|CDLL" --include=*.py . | head -40
+          echo "##### DONE"
+          EOF
+
       - name: Inspect
         run: |
-          cat > inspect.sh << 'EOF'
-          pkg update -y
-          pkg install -y python python-pip z3
-          echo "=== z3 version ==="
-          z3 --version
-          echo "=== libz3 ==="
-          ls -la $PREFIX/lib | grep -i z3
-          echo "=== python version ==="
-          python --version
-          echo "=== pip download sdist ==="
-          mkdir -p $HOME/zt && cd $HOME/zt
-          pip download z3-solver --no-deps --no-binary :all: --no-build-isolation -d . 2>&1 | tail -n 15
-          ls -la
-          echo "=== sdist python files ==="
-          tar tf z3_solver-*.tar.gz | grep -E "z3/(z3|z3core)\.py"
-          echo "=== top-level of sdist ==="
-          tar tf z3_solver-*.tar.gz | head -n 30
-          EOF
+          docker cp pypi.py tb:/data/data/com.termux/files/home/pypi.py
           docker cp inspect.sh tb:/data/data/com.termux/files/home/inspect.sh
-          docker exec -u system $TERMUX_ENV tb sh /data/data/com.termux/files/home/inspect.sh
+          docker exec -u system $TERMUX_ENV tb sh -c 'mkdir -p $HOME/art; sh $HOME/inspect.sh > $HOME/art/report.txt 2>&1; cat $HOME/art/report.txt'
+
+      - name: Copy report out
+        if: always()
+        run: |
+          mkdir -p out
+          docker cp tb:/data/data/com.termux/files/home/art/. out/ || true
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report
+          path: out/
