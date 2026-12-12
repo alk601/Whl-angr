@@ -1,0 +1,41 @@
+name: inspect-z3
+on: workflow_dispatch
+
+env:
+  TERMUX_ENV: >-
+    -e HOME=/data/data/com.termux/files/home
+    -e PREFIX=/data/data/com.termux/files/usr
+    -e PATH=/data/data/com.termux/files/usr/bin
+    -e TMPDIR=/data/data/com.termux/files/usr/tmp
+    -e LANG=en_US.UTF-8
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Start container
+        run: docker run -d --name tb termux/termux-docker:aarch64 sleep infinity
+
+      - name: Inspect
+        run: |
+          cat > inspect.sh << 'EOF'
+          pkg update -y
+          pkg install -y python python-pip z3
+          echo "=== z3 version ==="
+          z3 --version
+          echo "=== libz3 ==="
+          ls -la $PREFIX/lib | grep -i z3
+          echo "=== python version ==="
+          python --version
+          echo "=== pip download sdist ==="
+          mkdir -p $HOME/zt && cd $HOME/zt
+          pip download z3-solver --no-deps --no-binary :all: --no-build-isolation -d . 2>&1 | tail -n 15
+          ls -la
+          echo "=== sdist python files ==="
+          tar tf z3_solver-*.tar.gz | grep -E "z3/(z3|z3core)\.py"
+          echo "=== top-level of sdist ==="
+          tar tf z3_solver-*.tar.gz | head -n 30
+          EOF
+          docker cp inspect.sh tb:/data/data/com.termux/files/home/inspect.sh
+          docker exec -u system $TERMUX_ENV tb sh /data/data/com.termux/files/home/inspect.sh
