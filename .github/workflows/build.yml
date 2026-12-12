@@ -9,7 +9,7 @@ on:
       native_deps:
         description: "native deps to pre-build one by one (space separated, can be empty)"
         required: false
-        default: "cffi capstone==5.0.9 lmdb==3.0.0 msgspec psutil pydemumble pypcode==4.1.0 pyvex==10.0.8"
+        default: "cffi capstone==5.0.9 lmdb==3.0.0 msgspec psutil==7.2.2 pydemumble pypcode==4.1.0 pyvex==10.0.8"
       z3_stub_version:
         description: "version the fake z3-solver wheel reports (angr pins 5.4.1.0)"
         required: true
@@ -28,8 +28,17 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     steps:
+      - name: Restore wheel cache
+        uses: actions/cache/restore@v4
+        with:
+          path: wheelcache
+          key: wheels-${{ github.run_id }}
+          restore-keys: wheels-
+
       - name: Start container
-        run: docker run -d --name tb termux/termux-docker:aarch64 sleep infinity
+        run: |
+          mkdir -p wheelcache
+          docker run -d --name tb termux/termux-docker:aarch64 sleep infinity
 
       - name: Write scripts
         run: |
@@ -106,11 +115,24 @@ jobs:
           pip wheel . -w "$OUT" --no-deps
           ls -la "$OUT"
           EOF_STUB
+          cat > fetch_sdist.py << 'EOF_FETCH'
+          import json, sys, urllib.request, os
+          # usage: fetch_sdist.py <name> <version or ""> <outdir>
+          name, ver, out = sys.argv[1], sys.argv[2], sys.argv[3]
+          url = "https://pypi.org/pypi/%s/%sjson" % (name, (ver + "/") if ver else "")
+          with urllib.request.urlopen(url) as r:
+              d = json.load(r)
+          sd = [f for f in d["urls"] if f["packagetype"] == "sdist"][0]
+          os.makedirs(out, exist_ok=True)
+          dest = os.path.join(out, sd["filename"])
+          urllib.request.urlretrieve(sd["url"], dest)
+          print(dest)
+          EOF_FETCH
           cat > build.sh << 'EOF_BUILD'
           #!/bin/sh
           # Runs inside the Termux container as user "system".
           # Env: PKG_NAME, NATIVE_DEPS, Z3_STUB_VERSION
-          set -eu
+          set -u
           export DEBIAN_FRONTEND=noninteractive
           OUT="$HOME/out"
           LOGS="$HOME/logs"
@@ -121,15 +143,23 @@ jobs:
           pkg upgrade -y
           pkg install -y python python-pip clang make cmake ninja rust binutils libffi openssl \
             git patchelf pkg-config libxml2 libxslt zlib z3 curl
+          pkg install -y libandroid-utmp || echo "WARNING: libandroid-utmp not installed"
           python --version
-          pip install -U wheel setuptools --break-system-packages
+          pip install -U wheel setuptools nanobind --break-system-packages || exit 1
 
           export MAKEFLAGS="-j$(nproc)"
           export CARGO_BUILD_JOBS="$(nproc)"
+          # maturin (Rust) packages such as tibs need this on Android
+          export ANDROID_API_LEVEL=24
+
+          # wheels restored from the GitHub cache (read-only copies)
+          if ls "$HOME"/cache/*.whl >/dev/null 2>&1; then
+            cp -n "$HOME"/cache/*.whl "$OUT"/ && echo "restored cached wheels:" && ls "$OUT"
+          fi
 
           echo "##### z3-solver stub (uses Termux libz3.so, nothing is compiled)"
-          sh "$HOME/stub.sh" "$Z3_STUB_VERSION" "$OUT"
-          pip install --no-deps --break-system-packages --force-reinstall "$OUT"/z3_solver-*.whl
+          sh "$HOME/stub.sh" "$Z3_STUB_VERSION" "$OUT" || exit 1
+          pip install --no-deps --break-system-packages --force-reinstall "$OUT"/z3_solver-*.whl || exit 1
           python -c "
           import z3
           print('z3 module OK, version', z3.get_version_string())
@@ -137,14 +167,55 @@ jobs:
           s = z3.Solver()
           s.add(x * 3 == 12, x > 0)
           print(s.check(), s.model())
-          "
+          " || exit 1
+
+          # ---------- per-package build recipes ----------
+          build_plain() {
+            pip wheel "$1" -w "$OUT" --no-deps --find-links "$OUT"
+          }
+
+          # bionic has no robust mutexes; lmdb only disables them when ANDROID (not __ANDROID__) is defined
+          build_lmdb() {
+            CFLAGS="-DMDB_USE_ROBUST=0" build_plain "$1"
+          }
+
+          # psutil refuses sys.platform == "android"; treat it as linux, link Termux's utmpx shim
+          build_psutil() {
+            spec="$1"
+            ver=""
+            case "$spec" in *==*) ver="${spec#*==}" ;; esac
+            d="$HOME/psutil-src"
+            rm -rf "$d"; mkdir -p "$d"
+            python "$HOME/fetch_sdist.py" psutil "$ver" "$d" || return 1
+            cd "$d" && tar xzf psutil-*.tar.gz && cd psutil-*/ || return 1
+            sed -i 's/^LINUX = sys.platform.startswith("linux")/LINUX = sys.platform.startswith(("linux", "android"))/' psutil/_common.py
+            grep -n '^LINUX =' psutil/_common.py
+            LDFLAGS="-landroid-utmp" pip wheel . -w "$OUT" --no-deps
+          }
+
+          # pypcode's build requirements list PyPI "cmake", which pip then tries to compile from source.
+          # Use Termux's own cmake and skip build isolation instead.
+          build_pypcode() {
+            pip wheel "$1" -w "$OUT" --no-deps --no-build-isolation
+          }
 
           echo "##### native dependencies, one by one"
           FAILED=""
           for dep in $NATIVE_DEPS; do
+            base=$(echo "$dep" | sed 's/[=<>!~].*//' | tr '-' '_')
             name=$(echo "$dep" | tr -c 'A-Za-z0-9\n' '_')
-            echo "=== building $dep"
-            if pip wheel "$dep" -w "$OUT" --no-deps --find-links "$OUT" > "$LOGS/$name.log" 2>&1; then
+            echo "=== $dep"
+            if ls "$OUT"/"$base"-*.whl >/dev/null 2>&1; then
+              echo "    already built, skipping"
+              continue
+            fi
+            case "$base" in
+              lmdb)    fn=build_lmdb ;;
+              psutil)  fn=build_psutil ;;
+              pypcode) fn=build_pypcode ;;
+              *)       fn=build_plain ;;
+            esac
+            if ( $fn "$dep" ) > "$LOGS/$name.log" 2>&1; then
               echo "    OK"
             else
               echo "    FAILED: $dep  (last lines of log)"
@@ -155,16 +226,23 @@ jobs:
           echo "native deps failed:${FAILED:- none}"
 
           echo "##### main package: $PKG_NAME"
-          pip wheel "$PKG_NAME" -w "$OUT" --find-links "$OUT" --only-binary z3-solver 2>&1 | tee "$LOGS/main.log" | tail -n 60
+          pip wheel "$PKG_NAME" -w "$OUT" --find-links "$OUT" --only-binary z3-solver > "$LOGS/main.log" 2>&1
+          MAIN_RC=$?
+          tail -n 60 "$LOGS/main.log"
+          echo "main build exit code: $MAIN_RC"
           ls -la "$OUT"
 
-          echo "##### smoke test: install from the wheels only"
-          if pip install --no-index --find-links "$OUT" --break-system-packages "$PKG_NAME"; then
-            python -c "import $PKG_NAME; print('import OK', '$PKG_NAME')" || echo "SMOKE TEST: import failed"
-          else
-            echo "SMOKE TEST: install failed"
+          if [ "$MAIN_RC" -eq 0 ]; then
+            echo "##### smoke test: install from the wheels only"
+            if pip install --no-index --find-links "$OUT" --break-system-packages "$PKG_NAME"; then
+              python -c "import $PKG_NAME; print('import OK', '$PKG_NAME')" || echo "SMOKE TEST: import failed"
+              python -c "import z3, psutil, lmdb, pypcode, pyvex, capstone; print('native imports OK')" || echo "SMOKE TEST: native import failed"
+            else
+              echo "SMOKE TEST: install failed"
+            fi
           fi
-          echo "##### DONE"
+          echo "##### DONE (main exit code $MAIN_RC)"
+          exit "$MAIN_RC"
           EOF_BUILD
 
       - name: Build
@@ -175,7 +253,11 @@ jobs:
         run: |
           H=/data/data/com.termux/files/home
           docker cp stub.sh tb:$H/stub.sh
+          docker cp fetch_sdist.py tb:$H/fetch_sdist.py
           docker cp build.sh tb:$H/build.sh
+          if ls wheelcache/*.whl >/dev/null 2>&1; then
+            docker cp wheelcache tb:$H/cache
+          fi
           docker exec -u system $TERMUX_ENV \
             -e PKG_NAME -e NATIVE_DEPS -e Z3_STUB_VERSION \
             tb sh $H/build.sh
@@ -186,7 +268,15 @@ jobs:
           mkdir -p out
           docker cp tb:/data/data/com.termux/files/home/out/. out/ || true
           docker cp tb:/data/data/com.termux/files/home/logs out/logs || true
+          rm -rf wheelcache && mkdir -p wheelcache
+          cp out/*.whl wheelcache/ 2>/dev/null || true
           ls -la out
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: wheelcache
+          key: wheels-${{ github.run_id }}
 
       - uses: actions/upload-artifact@v4
         if: always()
